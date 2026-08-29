@@ -171,6 +171,39 @@ Every coffee helps keep Pencil growing. And if donating isn't your thing, starri
 
 [![Support me on Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/mysticknitscodes)
 
+## Kindle Scribe Support (kindle-scribe branch)
+
+The `kindle-scribe` branch contains a port of this plugin for the **Kindle Scribe (2024, B&W)**, tested with the **Kindle Scribe Premium Stylus**.
+
+> **Prerequisites:** Jailbroken Kindle Scribe with KOReader installed (tested on KOReader v2026.07).
+
+### Additional files in this branch
+
+- `calibrate.koplugin/` — A calibration utility that must be run **before** using pencil.koplugin. It maps the raw digitizer coordinates of the Kindle Scribe stylus to screen pixels.
+
+### Installation on Kindle Scribe
+
+1. Follow the standard installation steps above (copy `pencil.koplugin/` and replace `input.lua`).
+2. Additionally copy the `calibrate.koplugin/` directory into KOReader's `/plugins` directory.
+3. **Run calibration first:** In KOReader, open the Calibrate menu (Top menu > More tools > Calibrate) and follow the on-screen instructions. Tap the crosshairs with your stylus tip. This step is required — without it, stylus coordinates will be misaligned.
+4. After calibration, enable pencil.koplugin as described above.
+
+### Kindle Scribe-specific patches
+
+The following changes were made on top of the upstream plugin to support the Kindle Scribe's Wacom digitizer:
+
+- Raw digitizer coordinate scaling (x: 28–15528, y: 33–20817 → screen pixels)
+- Rotation-aware coordinate transform
+- Hover eraser suppression (the eraser end hovers before contact; without this patch it triggers false erases)
+- Top-zone menu guard (top 8% of screen reserved for KOReader menu)
+- Minimum stroke length filter (< 3 points discarded)
+- 25 ms PEN-UP debounce to avoid line artifacts
+- Eraser refresh fix (uses `refreshUI` instead of `refreshFast`)
+- Bounding-box precheck for eraser performance
+- Correct eraser→pen transition (no artifact on tool switch)
+
+---
+
 ## Acknowledgements
 
 Eraser end detection based on techniques from [eraser.koplugin](https://github.com/SimonLiu423/eraser.koplugin) by SimonLiu.
