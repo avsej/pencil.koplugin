@@ -44,6 +44,7 @@ end
 local TOOL_PEN = "pen"
 local TOOL_HIGHLIGHTER = "highlighter"
 local TOOL_ERASER = "eraser"
+local TOP_ZONE_RATIO = 0.08  -- top 8% of screen reserved for KOReader menu gestures
 
 -- Color picker trigger settings
 local COLOR_PICKER_DELAY_MS = 500  -- How long pen must be held still (milliseconds)
@@ -92,6 +93,7 @@ local Pencil = InputContainer:extend{
     -- Stylus callback for lowest latency (via Input:registerStylusCallback)
     stylus_callback_registered = false,
     pen_down = false,
+    pen_up_timer = nil,  -- debounce timer for PEN UP (Kindle Scribe digitizer glitches)
     erasing = false,  -- Track if currently in erase mode (for finger modifier)
     pen_x = 0,
     pen_y = 0,
@@ -117,7 +119,7 @@ local Pencil = InputContainer:extend{
     -- Tool settings
     tool_settings = {
         [TOOL_PEN] = {
-            width = 3,
+            width = 6,
             color = nil,  -- Blitbuffer color, set in init
             color_name = "Black",  -- For persistence and display
             alpha = 255,
@@ -211,6 +213,37 @@ function Pencil:init()
         self:loadStrokes()
     else
         logger.info("Pencil: doc_settings not ready in init, will load in onReaderReady")
+    end
+
+    -- Kindle Scribe KS2: raw Wacom digitizer needs coordinate scaling to screen pixels.
+    -- Calibrated defaults from 2026-08-28 calibration run via calibrate.koplugin.
+    self.digitizer_x_min = nil
+    self.digitizer_x_max = nil
+    self.digitizer_y_min = nil
+    self.digitizer_y_max = nil
+    if Device.model and Device.model:find("KindleScribe") then
+        local settings = G_reader_settings:readSetting("pencil_annotation_settings") or {}
+        local x_min = settings.digitizer_x_min or 28
+        local x_max = settings.digitizer_x_max or 15528
+        local y_min = settings.digitizer_y_min or 33
+        local y_max = settings.digitizer_y_max or 20817
+        local x_range = x_max - x_min
+        local y_range = y_max - y_min
+        if x_range <= 0 or x_range > 100000 or y_range <= 0 or y_range > 100000 then
+            logger.warn("Pencil: calibration values out of range, resetting to defaults")
+            x_min = 28;  x_max = 15528
+            y_min = 33;  y_max = 20817
+            settings.digitizer_x_min = x_min; settings.digitizer_x_max = x_max
+            settings.digitizer_y_min = y_min; settings.digitizer_y_max = y_max
+            G_reader_settings:saveSetting("pencil_annotation_settings", settings)
+        end
+        self.digitizer_x_min = x_min
+        self.digitizer_x_max = x_max
+        self.digitizer_y_min = y_min
+        self.digitizer_y_max = y_max
+        logger.info("Pencil: Kindle Scribe digitizer range X:",
+            self.digitizer_x_min, "–", self.digitizer_x_max,
+            "Y:", self.digitizer_y_min, "–", self.digitizer_y_max)
     end
 
     -- Check if plugin is enabled globally and auto-setup
@@ -343,6 +376,22 @@ end
 -- Raw stylus coordinates are in hardware space; framebuffer expects logical (rotated) space
 function Pencil:transformCoordinates(x, y)
     local rotation = Screen:getRotationMode()
+    -- Kindle Scribe KS2: scale raw Wacom digitizer coords to screen pixels
+    if self.digitizer_x_max then
+        local portrait_w, portrait_h
+        if rotation == 0 or rotation == 2 then
+            portrait_w, portrait_h = Screen:getWidth(), Screen:getHeight()
+        else
+            portrait_w, portrait_h = Screen:getHeight(), Screen:getWidth()
+        end
+        local x_range = self.digitizer_x_max - self.digitizer_x_min
+        local y_range = self.digitizer_y_max - self.digitizer_y_min
+        local px = math.floor((x - self.digitizer_x_min) * portrait_w / x_range)
+        local py = math.floor((y - self.digitizer_y_min) * portrait_h / y_range)
+        px = math.max(0, math.min(portrait_w - 1, px))
+        py = math.max(0, math.min(portrait_h - 1, py))
+        return PencilGeometry.transformForRotation(px, py, rotation, Screen:getWidth(), Screen:getHeight())
+    end
     return PencilGeometry.transformForRotation(x, y, rotation, Screen:getWidth(), Screen:getHeight())
 end
 
@@ -387,21 +436,38 @@ function Pencil:routeStylusSlot(input, slot)
     local overlay = self:isOverlayActive()
     if overlay and not self.owns_contact then return false end
 
+    -- Kindle Scribe: side button and eraser-end hover both send tool=2 with id=-1.
+    -- Without input.lua pressure filtering, these leak through and falsely activate
+    -- eraser mode or interrupt pen strokes. Drop them entirely.
+    if (slot.id or -1) < 0 and slot.tool == TOOL_TYPE_ERASER then
+        return true
+    end
+
     -- Detect eraser end via slot.tool BEFORE key events arrive
     -- This handles the timing issue where stylus callback fires before key events
-    if ((self.swap_eraser_and_highlighter and slot.tool == TOOL_TYPE_HIGHLIGHTER) or (not self.swap_eraser_and_highlighter and slot.tool == TOOL_TYPE_ERASER)) and not self.eraser_button_active then
+    -- Guard: require actual contact (id >= 0) so hover events don't trigger eraser mode.
+    if ((self.swap_eraser_and_highlighter and slot.tool == TOOL_TYPE_HIGHLIGHTER) or (not self.swap_eraser_and_highlighter and slot.tool == TOOL_TYPE_ERASER)) and not self.eraser_button_active and (slot.id or -1) >= 0 then
         logger.info("Pencil: Eraser end detected via slot.tool, activating eraser mode")
         self.eraser_button_active = true
         self.eraser_button_deleted = {}
     elseif ((self.swap_eraser_and_highlighter and not (slot.tool == TOOL_TYPE_HIGHLIGHTER)) or (not self.swap_eraser_and_highlighter and not (slot.tool == TOOL_TYPE_ERASER))) and self.eraser_button_active then
         -- Switched from eraser end to pen tip
         logger.info("Pencil: Pen tip detected via slot.tool, deactivating eraser mode")
+        -- Rebuild annotation groups BEFORE saving (ensures consistent saved state)
+        if self.annotation_rebuild_pending then
+            self.annotation_rebuild_pending = false
+            self:rebuildAnnotationGroups()
+        end
         if self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
             self:commitErase(self.eraser_button_deleted)
         end
         self.eraser_button_active = false
         self.eraser_button_deleted = nil
+        self.eraser_tool_active = false  -- Kindle: BTN_TOOL_PEN kommt nicht immer
         UIManager:setDirty(self.view, "ui")
+        -- Consume the transition event — slot coords are still at eraser position.
+        -- The next real pen-down event will start a clean stroke.
+        return true
     end
 
     -- Eraser mode (from eraser end or hardware button) - works even if pencil disabled
@@ -420,9 +486,9 @@ function Pencil:routeStylusSlot(input, slot)
                 self:paintTo(Screen.bb, 0, 0)
                 local rx, ry, rw, rh = self:erasedStrokesRefreshRect(deleted)
                 if rx then
-                    Screen:refreshFast(rx, ry, rw, rh)
+                    Screen:refreshUI(rx, ry, rw, rh)
                 else
-                    Screen:refreshFast(0, 0, Screen:getWidth(), Screen:getHeight())
+                    Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
                 end
             end
             -- Also remove any native KOReader text highlight at this position.
@@ -552,6 +618,17 @@ function Pencil:routeStylusSlot(input, slot)
 
     -- Handle pen/highlighter mode
     if slot.id and slot.id >= 0 then
+        -- Cancel any pending debounced pen-up (contact resumed before timeout)
+        if self.pen_up_timer then
+            UIManager:unschedule(self.pen_up_timer)
+            self.pen_up_timer = nil
+            -- End the previous stroke before starting a new one — prevents line
+            -- artifacts between end-of-line and start-of-next-line when writing fast
+            if self.pen_down then
+                self.pen_down = false
+                self:endRawStroke()
+            end
+        end
         -- Pen down or moving
         if not self.pen_down then
             -- Start new stroke. (Pen taps on an open color picker never get
@@ -606,14 +683,20 @@ function Pencil:routeStylusSlot(input, slot)
             end
         end
     else
-        -- Pen lifted (id == -1)
-        if self.pen_down and not self.erasing then
-            self.pen_down = false
-            self:cancelColorPickerTimer()
-            self:endRawStroke()
-            if self.input_debug_mode then
-                self:writeDebugLog("=== PEN UP ===")
-            end
+        -- Pen lifted (id == -1): debounce to ignore brief digitizer glitches
+        if self.pen_down and not self.erasing and not self.pen_up_timer then
+            local plugin = self
+            self.pen_up_timer = UIManager:scheduleIn(0.025, function()
+                plugin.pen_up_timer = nil
+                if plugin.pen_down and not plugin.erasing then
+                    plugin.pen_down = false
+                    plugin:cancelColorPickerTimer()
+                    plugin:endRawStroke()
+                    if plugin.input_debug_mode then
+                        plugin:writeDebugLog("=== PEN UP ===")
+                    end
+                end
+            end)
         end
     end
 
@@ -631,6 +714,10 @@ function Pencil:teardownStylusCallback()
 
     self.stylus_callback_registered = false
     self.pen_down = false
+    if self.pen_up_timer then
+        UIManager:unschedule(self.pen_up_timer)
+        self.pen_up_timer = nil
+    end
     logger.info("Pencil: stylus callback unregistered")
 end
 
@@ -743,7 +830,8 @@ function Pencil:endRawStroke()
             tostring(self.current_stroke ~= nil),
             self.current_stroke and #self.current_stroke.points or 0))
     end
-    if self.current_stroke and #self.current_stroke.points >= 1 then
+    if self.current_stroke and #self.current_stroke.points >= 3 then
+        self.current_stroke.bbox = PencilGeometry.computeStrokeBbox(self.current_stroke)
         table.insert(self.strokes, self.current_stroke)
         self:indexStroke(#self.strokes, self.current_stroke.page)
         table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
@@ -1051,7 +1139,7 @@ function Pencil:loadSettings()
     -- Always start with pencil tool when opening a book
     self.current_tool = TOOL_PEN
     -- Input debug mode: log all input details
-    self.input_debug_mode = settings.input_debug_mode or false
+    self.input_debug_mode = true  -- TEMP: Kindle Scribe debug
     -- Experimental features
     self.experimental_bookmark_sync = settings.experimental_bookmark_sync or false
     -- Swap eraser and highlighter
@@ -1071,17 +1159,6 @@ function Pencil:loadSettings()
         end
     end
     -- Load pen width if previously chosen via the experimental width picker.
-    -- Validated against available_widths so a malformed settings file can't
-    -- inject arbitrary widths.
-    local saved_width = settings.pen_width
-    if saved_width then
-        for _, w in ipairs(self.available_widths) do
-            if w.width == saved_width then
-                self.tool_settings[TOOL_PEN].width = saved_width
-                break
-            end
-        end
-    end
 end
 
 -- Save plugin settings
@@ -1578,6 +1655,10 @@ function Pencil:onKeyRelease(key)
             self:commitErase(self.eraser_button_deleted)
         end
         self.eraser_button_deleted = nil
+        if self.annotation_rebuild_pending then
+            self.annotation_rebuild_pending = false
+            self:rebuildAnnotationGroups()
+        end
         UIManager:setDirty(self.view, "ui")
         return true
     end
@@ -1591,6 +1672,10 @@ function Pencil:onKeyRelease(key)
         self.eraser_button_active = false
         self.eraser_button_deleted = nil
         self.eraser_tool_active = false
+        if self.annotation_rebuild_pending then
+            self.annotation_rebuild_pending = false
+            self:rebuildAnnotationGroups()
+        end
         UIManager:setDirty(self.view, "ui")
         return true
     end
@@ -1775,6 +1860,7 @@ end
 -- Handle swipe gestures (block them when drawing mode is active)
 function Pencil:onDrawSwipe(ges)
     if not self:isEnabled() or self:isOverlayActive() then return false end
+    if self:isInTopZone(ges) then return false end
 
     -- If raw input detected pen, block swipe to prevent page turns
     if self.pen_down then return true end
@@ -1790,6 +1876,7 @@ end
 -- Handle tip long press (hold gesture)
 function Pencil:onDrawHold(ges)
     if not self:isEnabled() or self:isOverlayActive() then return false end
+    if self:isInTopZone(ges) then return false end
 
     -- If raw input detected pen, block hold to prevent reader highlight mode
     if self.pen_down then return true end
@@ -2536,6 +2623,7 @@ end
 -- This handler blocks gestures and is a backup if raw input not working
 function Pencil:onDrawTouch(ges)
     if not self:isEnabled() or self:isOverlayActive() then return false end
+    if self:isInTopZone(ges) then return false end
 
     -- Check if this is a finger touch (not pen) - let gesture system handle it
     local is_pen, _ = self:isPenInput(ges)
@@ -2599,6 +2687,11 @@ end
 
 -- Check if this is a stylus/pen event (not finger)
 -- Returns: is_pen (boolean), is_eraser_end (boolean), is_highlighter (boolean)
+function Pencil:isInTopZone(ges)
+    if not ges or not ges.pos then return false end
+    return ges.pos.y < Screen:getHeight() * TOP_ZONE_RATIO
+end
+
 function Pencil:isPenInput(ges)
     if Device:isEmulator() then
         return true, false, false
@@ -2645,6 +2738,7 @@ end
 -- Called on tap - create a dot or erase at point
 function Pencil:onDrawTap(ges)
     if not self:isEnabled() or self:isOverlayActive() then return false end
+    if self:isInTopZone(ges) then return false end
 
     -- If raw input detected pen recently, block tap to prevent navigation
     -- Note: pen_down will be false by tap time, but we may have just drawn
@@ -2729,6 +2823,7 @@ end
 -- This handler blocks gestures and handles eraser mode
 function Pencil:onDrawPan(ges)
     if not self:isEnabled() or self:isOverlayActive() then return false end
+    if self:isInTopZone(ges) then return false end
 
     -- Check if raw input hook detected pen - if so, block gesture
     -- Raw input handles all drawing; this just needs to block swipe/pan gestures
@@ -3945,30 +4040,20 @@ function Pencil:eraseAtPoint(x, y, page)
     local deleted = {}
     local indices_to_remove = {}
 
-    -- Iterate only strokes on the current page via the page index. Keeps the
-    -- per-sample erase cost O(strokes-on-page) instead of O(total-strokes).
+    -- Iterate only strokes on the current page via the page index.
     local page_indices = self.page_strokes and self.page_strokes[page] or nil
     if page_indices then
         for _, i in ipairs(page_indices) do
             local stroke = self.strokes[i]
             if stroke then
-                if self.input_debug_mode and stroke.points and #stroke.points > 0 then
-                    local min_x, max_x, min_y, max_y = stroke.points[1].x, stroke.points[1].x, stroke.points[1].y, stroke.points[1].y
-                    for _, pt in ipairs(stroke.points) do
-                        if pt.x < min_x then min_x = pt.x end
-                        if pt.x > max_x then max_x = pt.x end
-                        if pt.y < min_y then min_y = pt.y end
-                        if pt.y > max_y then max_y = pt.y end
-                    end
-                    self:writeDebugLog(string.format("ERASE: stroke %d bounds: (%d-%d, %d-%d), eraser at (%d,%d) threshold=%d",
-                        i, min_x, max_x, min_y, max_y, x, y, eraser_width))
-                end
-                if self:isPointNearStroke(x, y, stroke, eraser_width) then
+                -- Fast bbox precheck: skip stroke entirely if eraser can't possibly touch it
+                local b = stroke.bbox
+                if b and (x < b.x0 - eraser_width or x > b.x1 + eraser_width or
+                          y < b.y0 - eraser_width or y > b.y1 + eraser_width) then
+                    -- eraser outside bbox → skip point-level scan
+                elseif self:isPointNearStroke(x, y, stroke, eraser_width) then
                     table.insert(deleted, stroke)
                     table.insert(indices_to_remove, i)
-                    if self.input_debug_mode then
-                        self:writeDebugLog(string.format("ERASE: found stroke %d to delete", i))
-                    end
                 end
             end
         end
@@ -3981,7 +4066,9 @@ function Pencil:eraseAtPoint(x, y, page)
             table.remove(self.strokes, idx)
         end
         self:rebuildPageIndex()
-        self:rebuildAnnotationGroups()
+        -- rebuildAnnotationGroups is expensive (sorts all strokes, removes/re-adds bookmarks).
+        -- Defer to eraser pen-up — set a flag here, call once when erasing ends.
+        self.annotation_rebuild_pending = true
         if self.input_debug_mode then
             self:writeDebugLog(string.format("ERASE: deleted %d strokes", #deleted))
         end
