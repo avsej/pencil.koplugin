@@ -26,6 +26,9 @@ local function loadPencil()
     for _, name in ipairs(stubbed) do
         package.loaded[name] = permissive()
     end
+    -- KOReader runs scheduled tasks; run them synchronously so the Scribe
+    -- port's deferred pen-up still ends the stroke under test.
+    package.loaded["ui/uimanager"].scheduleIn = function(_, _, action) action() end
     package.loaded["ui/widget/container/inputcontainer"] = {
         extend = function(_, class) return class end,
     }
