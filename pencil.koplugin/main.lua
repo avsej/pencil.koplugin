@@ -493,7 +493,7 @@ function Pencil:routeStylusSlot(input, slot)
         end
         self.eraser_button_active = false
         self.eraser_button_deleted = nil
-        self.eraser_tool_active = false  -- Kindle: BTN_TOOL_PEN kommt nicht immer
+        self.eraser_tool_active = false  -- Kindle: BTN_TOOL_PEN is not always sent
         UIManager:setDirty(self.view, "ui")
         -- Consume the transition event — slot coords are still at eraser position.
         -- The next real pen-down event will start a clean stroke.

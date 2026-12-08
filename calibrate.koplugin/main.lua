@@ -1,15 +1,15 @@
 --[[
-calibrate.koplugin  —  Wacom-Digitizer-Kalibrierung für pencil.koplugin
+calibrate.koplugin  —  Wacom digitizer calibration for pencil.koplugin
 
-Zeigt 5 Fadenkreuze nacheinander (kein Dokument nötig, kein Auto-Zoom).
-Jeder Tipper wird als Roh-Koordinate erfasst.
-Nach 5 Messungen: lineare Regression → neue x_min/x_max/y_min/y_max.
-Ergebnis gespeichert in:
+Shows 5 crosshair targets one after another (no document needed, no auto-zoom).
+Each tap is captured as a raw coordinate.
+After 5 measurements: linear regression → new x_min/x_max/y_min/y_max.
+Result saved to:
   • G_reader_settings (pencil_annotation_settings)
   • /mnt/us/pencil_calib.txt
 
-Menü: KOReader → Mehr Tools → Digitizer-Kalibrierung
-(sichtbar sowohl im Datei-Browser als auch im Dokument-Lesemodus)
+Menu: KOReader → More Tools → Digitizer Calibration
+(visible both in the file browser and in document reading mode)
 --]]
 
 local Device = require("device")
@@ -27,7 +27,7 @@ if not Device:isTouchDevice() then
     return { disabled = true }
 end
 
--- ── Lineare Regression  y = m*x + b ──────────────────────────────────────────
+-- ── Linear regression  y = m*x + b ───────────────────────────────────────────
 
 local function linreg(xs, ys)
     local n = #xs
@@ -45,17 +45,17 @@ local function linreg(xs, ys)
     return m, b
 end
 
--- ── 5 Kalibrierpunkte (Portrait-Verhältnis, Abstand 10% vom Rand) ────────────
+-- ── 5 calibration points (portrait aspect ratio, 10% from the edge) ──────────
 
 local TARGETS = {
-    { rx = 0.50, ry = 0.50, name = "Mitte       (1/5)" },
-    { rx = 0.10, ry = 0.10, name = "Oben-Links  (2/5)" },
-    { rx = 0.90, ry = 0.10, name = "Oben-Rechts (3/5)" },
-    { rx = 0.10, ry = 0.90, name = "Unten-Links (4/5)" },
-    { rx = 0.90, ry = 0.90, name = "Unten-Rechts(5/5)" },
+    { rx = 0.50, ry = 0.50, name = "Center      (1/5)" },
+    { rx = 0.10, ry = 0.10, name = "Top left    (2/5)" },
+    { rx = 0.90, ry = 0.10, name = "Top right   (3/5)" },
+    { rx = 0.10, ry = 0.90, name = "Bottom left (4/5)" },
+    { rx = 0.90, ry = 0.90, name = "Bottom right(5/5)" },
 }
 
--- ── Vollbild-Fadenkreuz-Widget ────────────────────────────────────────────────
+-- ── Full-screen crosshair widget ──────────────────────────────────────────────
 
 local CrosshairWidget = InputContainer:extend{
     target_rx = 0.5,
@@ -78,28 +78,28 @@ function CrosshairWidget:paintTo(bb, x, y)
     local tx = math.floor(self.target_rx * W)
     local ty = math.floor(self.target_ry * H)
 
-    -- Weißer Hintergrund
+    -- White background
     bb:paintRect(0, 0, W, H, Blitbuffer.COLOR_WHITE)
 
-    -- Fadenkreuz-Arme (120 px Länge, 5 px breit)
+    -- Crosshair arms (120 px long, 5 px wide)
     local arm, lw = 120, 5
     bb:paintRect(tx - arm, ty - lw,  arm * 2, lw * 2, Blitbuffer.COLOR_BLACK)
     bb:paintRect(tx - lw,  ty - arm, lw * 2, arm * 2, Blitbuffer.COLOR_BLACK)
 
-    -- Äußeres Quadrat (50 px Radius, 4 px Linienstärke)
+    -- Outer square (50 px radius, 4 px line width)
     local b, bw = 50, 4
     bb:paintRect(tx - b,      ty - b,       b * 2, bw,    Blitbuffer.COLOR_BLACK)
     bb:paintRect(tx - b,      ty + b - bw,  b * 2, bw,    Blitbuffer.COLOR_BLACK)
     bb:paintRect(tx - b,      ty - b,       bw,    b * 2, Blitbuffer.COLOR_BLACK)
     bb:paintRect(tx + b - bw, ty - b,       bw,    b * 2, Blitbuffer.COLOR_BLACK)
 
-    -- Innerer Punkt (10 px Radius, schwarz, Mitte weiß)
+    -- Inner dot (10 px radius, black, white center)
     bb:paintRect(tx - 10, ty - 10, 20, 20, Blitbuffer.COLOR_BLACK)
     bb:paintRect(tx -  5, ty -  5, 10, 10, Blitbuffer.COLOR_WHITE)
 end
 
 function CrosshairWidget:onShow()
-    -- Roh-Stylus-Events abfangen, bevor Gesture-Detektor greift
+    -- Capture raw stylus events before the gesture detector sees them
     if Input and Input.registerStylusCallback then
         local w = self
         Input:registerStylusCallback(function(inp, slot)
@@ -113,30 +113,30 @@ function CrosshairWidget:onShow()
 end
 
 function CrosshairWidget:onStylusSlot(inp, slot)
-    -- Ersten Pen-Down-Event erfassen
+    -- Capture the first pen-down event
     if not self._captured and slot.id and slot.id >= 0 then
         self._captured = true
-        -- Callback sofort deregistrieren
+        -- Unregister the callback immediately
         if Input and Input.unregisterStylusCallback then
             Input:unregisterStylusCallback()
         end
         local rx  = slot.x or 0
         local ry  = slot.y or 0
         local cb  = self.on_tap
-        -- Schließen und Callback versetzt ausführen (nicht aus Event-Handler heraus)
+        -- Close and run the callback deferred (not from inside the event handler)
         UIManager:scheduleIn(0, function()
             UIManager:close(self)
             if cb then cb(rx, ry) end
         end)
     end
-    return true  -- dominiert: alle Events schlucken
+    return true  -- dominate: swallow all events
 end
 
--- ── Haupt-Plugin ──────────────────────────────────────────────────────────────
+-- ── Main plugin ───────────────────────────────────────────────────────────────
 
 local CalibratePlugin = InputContainer:extend{
     name        = "digitizer_calibrate",
-    is_doc_only = false,   -- auch im Datei-Browser sichtbar
+    is_doc_only = false,   -- also visible in the file browser
     _results    = nil,
 }
 
@@ -148,7 +148,7 @@ end
 
 function CalibratePlugin:addToMainMenu(menu_items)
     menu_items.digitizer_calibrate = {
-        text = "Digitizer-Kalibrierung",
+        text = "Digitizer Calibration",
         sorting_hint = "more_tools",
         callback = function()
             self:run()
@@ -156,25 +156,25 @@ function CalibratePlugin:addToMainMenu(menu_items)
     }
 end
 
--- Einstiegspunkt
+-- Entry point
 
 function CalibratePlugin:run()
     self._results = {}
     UIManager:show(InfoMessage:new{
-        text = "Digitizer-Kalibrierung\n\n"
-            .. "Kindle HOCHKANT (Portrait) halten.\n\n"
-            .. "Es erscheinen 5 Fadenkreuze nacheinander.\n"
-            .. "Jeden Mittelpunkt einmal genau antippen.\n"
-            .. "Nach dem Tippen werden die Roh-Koordinaten\n"
-            .. "kurz auf dem Bildschirm angezeigt.\n\n"
-            .. "[OK zum Starten]",
+        text = "Digitizer Calibration\n\n"
+            .. "Hold the Kindle in portrait orientation.\n\n"
+            .. "5 crosshair targets appear one after another.\n"
+            .. "Tap each center point exactly once.\n"
+            .. "After each tap the raw coordinates are\n"
+            .. "shown briefly on the screen.\n\n"
+            .. "[OK to start]",
         dismiss_callback = function()
             self:step(1)
         end,
     })
 end
 
--- Einzelnen Schritt anzeigen
+-- Show a single step
 
 function CalibratePlugin:step(idx)
     if idx > #TARGETS then
@@ -191,7 +191,7 @@ function CalibratePlugin:step(idx)
         target_rx = tgt.rx,
         target_ry = tgt.ry,
         on_tap = function(raw_x, raw_y)
-            -- Messung speichern
+            -- Save the measurement
             table.insert(plugin._results, {
                 name = tgt.name,
                 sx   = math.floor(tgt.rx * W),
@@ -203,10 +203,10 @@ function CalibratePlugin:step(idx)
                 math.floor(tgt.rx*W), math.floor(tgt.ry*H),
                 "raw abs_x,abs_y =", raw_x, raw_y)
 
-            -- Bestätigung mit Roh-Werten (kein Timeout → User tippt OK)
+            -- Confirmation with raw values (no timeout → user taps OK)
             local next_hint = idx < #TARGETS
-                and ("\n\n[OK → Punkt " .. (idx+1) .. "/5]")
-                or  "\n\n[OK → Ergebnis]"
+                and ("\n\n[OK → point " .. (idx+1) .. "/5]")
+                or  "\n\n[OK → result]"
             UIManager:show(InfoMessage:new{
                 text = "✓  " .. tgt.name
                     .. "\n\nabs_x = " .. raw_x
@@ -220,13 +220,13 @@ function CalibratePlugin:step(idx)
     })
 end
 
--- Kalibrierung berechnen und speichern
+-- Compute and save the calibration
 
 function CalibratePlugin:finish()
     local R = self._results
     if #R < 5 then
         UIManager:show(InfoMessage:new{
-            text = "Kalibrierung unvollständig — bitte neu starten.",
+            text = "Calibration incomplete — please start over.",
         })
         return
     end
@@ -234,8 +234,8 @@ function CalibratePlugin:finish()
     local W = Screen:getWidth()
     local H = Screen:getHeight()
 
-    -- Achsen-Mapping: slot.x → screen_x (horizontal), slot.y → screen_y (vertikal)
-    -- rx = slot.x-Wert, ry = slot.y-Wert
+    -- Axis mapping: slot.x → screen_x (horizontal), slot.y → screen_y (vertical)
+    -- rx = slot.x value, ry = slot.y value
 
     local slot_x_vals, scr_x_vals = {}, {}
     local slot_y_vals, scr_y_vals = {}, {}
@@ -258,7 +258,7 @@ function CalibratePlugin:finish()
     local y_min = math.floor(-b_y / m_y)
     local y_max = math.floor((H - b_y) / m_y)
 
-    -- In G_reader_settings speichern (pencil.koplugin liest sie beim nächsten Start)
+    -- Save to G_reader_settings (pencil.koplugin reads them on next start)
     local s = G_reader_settings:readSetting("pencil_annotation_settings") or {}
     s.digitizer_x_min = x_min
     s.digitizer_x_max = x_max
@@ -267,22 +267,22 @@ function CalibratePlugin:finish()
     G_reader_settings:saveSetting("pencil_annotation_settings", s)
     G_reader_settings:flush()
 
-    -- Ergebnis-Datei schreiben (lesbar per USB/MTP)
+    -- Write the result file (readable via USB/MTP)
     local path = "/mnt/us/pencil_calib.txt"
     local f = io.open(path, "w")
     if f then
-        f:write("=== Digitizer-Kalibrierung ===\n")
+        f:write("=== Digitizer Calibration ===\n")
         f:write(os.date("%Y-%m-%d %H:%M:%S") .. "\n")
         f:write(string.format("Screen: %d x %d px\n\n", W, H))
-        f:write("Messungen:\n")
+        f:write("Measurements:\n")
         for _, r in ipairs(R) do
             f:write(string.format(
-                "  %-22s  Ziel=(%4d,%4d)  abs_x=%6d  abs_y=%6d\n",
+                "  %-22s  target=(%4d,%4d)  abs_x=%6d  abs_y=%6d\n",
                 r.name, r.sx, r.sy, r.rx, r.ry
             ))
         end
         f:write(string.format(
-            "\nErgebnis (in pencil_annotation_settings):\n"
+            "\nResult (in pencil_annotation_settings):\n"
             .. "  digitizer_x_min = %d\n"
             .. "  digitizer_x_max = %d\n"
             .. "  digitizer_y_min = %d\n"
@@ -293,11 +293,11 @@ function CalibratePlugin:finish()
         logger.info("Calibrate: results written to", path)
     end
 
-    -- Zusammenfassung am Bildschirm
-    -- Pencil-Plugin-Callback wiederherstellen (wurde durch Kalibrierung überschrieben)
+    -- Summary on screen
+    -- Restore the pencil plugin callback (it was overwritten by the calibration)
     local pencil = self.ui and self.ui.pencil_annotation
     if pencil and pencil.isEnabled and pencil:isEnabled() then
-        pencil.stylus_callback_registered = false  -- Flag zurücksetzen
+        pencil.stylus_callback_registered = false  -- reset the flag
         if pencil.setupStylusCallback then
             pencil:setupStylusCallback()
         end
@@ -306,12 +306,12 @@ function CalibratePlugin:finish()
 
     UIManager:show(InfoMessage:new{
         text = string.format(
-            "✓ Kalibrierung gespeichert!\n\n"
+            "✓ Calibration saved!\n\n"
             .. "x_min = %d   x_max = %d\n"
             .. "y_min = %d   y_max = %d\n\n"
-            .. "Datei: /mnt/us/pencil_calib.txt\n\n"
-            .. "Stift sofort einsatzbereit\n"
-            .. "(kein Neustart nötig).",
+            .. "File: /mnt/us/pencil_calib.txt\n\n"
+            .. "Pen is ready to use immediately\n"
+            .. "(no restart needed).",
             x_min, x_max, y_min, y_max
         ),
     })
